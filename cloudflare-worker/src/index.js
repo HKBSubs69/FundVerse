@@ -609,15 +609,13 @@ async function handleManualUpiSubmission(req, env) {
         timeZone: "Asia/Kolkata",
       }),
       paymentMethod: "manual-upi",
-      status: "confirmed", // Manual UPI is confirmed on submission
+      status: "pending", // Manual UPI requires admin verification
       consentAccepted: true,
       timestamp: new Date(),
     });
 
-    // Update public stats immediately for manual UPI
-    await updatePublicStats(env, Number(amount), 1);
-
-    return json({ status: "SUCCESS", docId: newDoc.id }, 200, env);
+    // Manual UPI is stored for review and never counted automatically.
+    return json({ status: "PENDING_REVIEW", docId: newDoc.id }, 200, env);
   } catch (error) {
     console.error("Manual UPI submission error:", error);
     return json({ error: "Failed to record manual UPI contribution." }, 500, env);
