@@ -38,7 +38,7 @@ service cloud.firestore {
         request.resource.data.email is string &&
         request.resource.data.email.size() > 0 && request.resource.data.email.size() < 200 &&
         request.resource.data.amount is number &&
-        request.resource.data.amount > 0 && request.resource.data.amount <= 1000000 &&
+        request.resource.data.amount > 0 &&
         request.resource.data.txnID is string &&
         request.resource.data.txnID.size() > 0 && request.resource.data.txnID.size() < 100 &&
         (!("phone" in request.resource.data) || request.resource.data.phone is string) &&
