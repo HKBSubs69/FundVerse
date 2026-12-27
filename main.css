@@ -167,3 +167,82 @@ footer { margin-top: 18px; color: #cfcfcf; font-size: 0.9rem; padding: 12px; }
   #loading-text { font-size: 1rem; }
   .donation-section { padding: 14px; }
 }
+
+/* ============================================================
+   FUNDVERSE NEUBRUTALIST CONTRIBUTION PAGE
+   Visual-only layer: payment logic and data remain unchanged.
+   ============================================================ */
+:root {
+  --neo-ink: #171717;
+  --neo-paper: #fff7e8;
+  --neo-red: #ff4b3e;
+  --neo-yellow: #ffd84d;
+  --neo-blue: #8fd3ff;
+  --neo-shadow: 6px 6px 0 var(--neo-ink);
+}
+
+body {
+  background: var(--neo-paper);
+  color: var(--neo-ink);
+  font-family: "Arial Black", Impact, Haettenschweiler, system-ui, sans-serif;
+  padding-bottom: 46px;
+}
+
+.loader { background: var(--neo-yellow); }
+.spinner { border-radius: 0; border: 5px solid var(--neo-ink); border-top-color: var(--neo-red); box-shadow: var(--neo-shadow); }
+#loading-text { color: var(--neo-ink); font-weight: 800; }
+
+header {
+  background: var(--neo-yellow);
+  border-bottom: 4px solid var(--neo-ink);
+  padding: 28px 12px 18px;
+}
+header .glow {
+  color: var(--neo-ink);
+  text-shadow: 4px 4px 0 var(--neo-red);
+  text-transform: uppercase;
+  letter-spacing: -1px;
+}
+header .subtitle { color: var(--neo-ink); font-weight: 900; }
+header .tagline { color: var(--neo-ink); font-weight: 700; }
+
+.progress-section { background: var(--neo-blue); padding: 18px 0 8px; border-bottom: 3px solid var(--neo-ink); }
+.progress-bar-container { background: var(--neo-paper); border: 3px solid var(--neo-ink); border-radius: 0; box-shadow: 4px 4px 0 var(--neo-ink); }
+#progress-bar { background: var(--neo-red); }
+#raised-amount { color: var(--neo-ink); font-weight: 900; }
+
+.donation-section {
+  background: var(--neo-paper);
+  border: 3px solid var(--neo-ink);
+  border-radius: 0;
+  box-shadow: var(--neo-shadow);
+  margin-top: 28px;
+}
+.donation-section h2 { color: var(--neo-ink); text-transform: uppercase; letter-spacing: -1px; }
+label { color: var(--neo-ink); font-weight: 900; }
+input, select, button {
+  border: 3px solid var(--neo-ink);
+  border-radius: 0;
+  box-shadow: 3px 3px 0 var(--neo-ink);
+  background: #fff;
+  color: var(--neo-ink);
+  font-weight: 700;
+}
+input:focus, select:focus { outline: 3px solid var(--neo-red); outline-offset: 2px; }
+input::placeholder { color: #656565; }
+.payment-method-display { border: 3px solid var(--neo-ink); border-radius: 0; box-shadow: 3px 3px 0 var(--neo-ink); background: var(--neo-yellow); color: var(--neo-ink); font-weight: 900; }
+#cashfree-hint { color: var(--neo-ink); font-weight: 700; line-height: 1.45; }
+button { background: var(--neo-red); color: var(--neo-ink); font-weight: 900; text-transform: uppercase; box-shadow: 5px 5px 0 var(--neo-ink); }
+button:hover { background: var(--neo-yellow); transform: translate(2px, 2px); box-shadow: 3px 3px 0 var(--neo-ink); }
+button:disabled { opacity: .65; transform: none; }
+
+.contact-section { border-top: 4px solid var(--neo-ink); background: var(--neo-lilac, #d8c4ff); color: var(--neo-ink); }
+.contact-section h3, .contact-section p { color: var(--neo-ink); }
+.email-link { color: var(--neo-ink); background: var(--neo-yellow); padding: 2px 5px; border: 2px solid var(--neo-ink); }
+footer { color: var(--neo-paper); background: var(--neo-ink); }
+
+@media (max-width: 480px) {
+  .donation-section { width: 92%; margin-top: 24px; padding: 14px 10px; }
+  header .glow { font-size: 2rem; }
+  input, select, button, .payment-method-display { width: 94%; }
+}
