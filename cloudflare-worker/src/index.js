@@ -249,6 +249,27 @@ function isCounted(status) {
   return status === "SUCCESS" || status === "confirmed";
 }
 
+async function rebuildPublicStats(env) {
+  const allDonations = await firestoreQuery(env, COLLECTION);
+  let totalRaised = 0;
+  let contributorCount = 0;
+
+  for (const donation of allDonations) {
+    if (!donation.fields.status || isCounted(donation.fields.status)) {
+      totalRaised += Number(donation.fields.amount) || 0;
+      contributorCount += 1;
+    }
+  }
+
+  await firestoreSet(env, STATS_DOC_PATH, {
+    totalRaised,
+    contributorCount,
+    updatedAt: new Date().toISOString(),
+  });
+
+  return { totalRaised, contributorCount };
+}
+
 async function updatePublicStats(env, amountDelta, countDelta) {
   const statsDocPath = STATS_DOC_PATH;
   const token = await getAccessToken(env);
@@ -257,29 +278,12 @@ async function updatePublicStats(env, amountDelta, countDelta) {
   const existingStats = await firestoreGet(env, statsDocPath);
 
   if (!existingStats) {
-    // If it doesn't exist, perform migration
+    // If it doesn't exist, rebuild from source records. The newly written
+    // donation is already included, so do not apply the delta a second time.
     console.log("PublicStats/CampaignTotals not found. Performing initial migration.");
-    const allDonations = await firestoreQuery(env, COLLECTION);
-
-    let initialTotalRaised = 0;
-    let initialContributorCount = 0;
-
-    for (const donation of allDonations) {
-  const status = donation.fields.status;
-
-  if (!status || isCounted(status)) {
-    initialTotalRaised += Number(donation.fields.amount) || 0;
-    initialContributorCount += 1;
-  }
-}
-
-    // Create the document with initial values
-    await firestoreSet(env, statsDocPath, {
-      totalRaised: initialTotalRaised,
-      contributorCount: initialContributorCount,
-      updatedAt: new Date().toISOString(),
-    });
-    console.log(`PublicStats/CampaignTotals initialized with totalRaised: ${initialTotalRaised}, contributorCount: ${initialContributorCount}`);
+    const rebuilt = await rebuildPublicStats(env);
+    console.log(`PublicStats/CampaignTotals initialized with totalRaised: ${rebuilt.totalRaised}, contributorCount: ${rebuilt.contributorCount}`);
+    return;
   }
 
   // Atomically increments numeric fields on a doc (creates the doc if
@@ -616,29 +620,23 @@ async function handleGetPublicStats(req, env) {
   try {
     const stats = await firestoreGet(env, STATS_DOC_PATH);
     if (stats) {
+      // Repair aggregates that were left stale by a partial donation write or
+      // an earlier worker deployment. This keeps the public page correct even
+      // when the donation document was saved but the delta update failed.
+      const updatedAt = Date.parse(stats.fields.updatedAt || "");
+      if (!Number.isFinite(updatedAt) || Date.now() - updatedAt > 5 * 60 * 1000) {
+        const rebuilt = await rebuildPublicStats(env);
+        return json(rebuilt, 200, env);
+      }
       return json(stats.fields, 200, env);
-        } else {
+    } else {
       console.log("PublicStats/CampaignTotals not found during GET request. Attempting initial migration.");
-
-      await updatePublicStats(env, 0, 0);
-
-      const migratedStats = await firestoreGet(env, STATS_DOC_PATH);
-
-      return json(
-        migratedStats?.fields || {
-          totalRaised: 0,
-          contributorCount: 0,
-        },
-        200,
-        env
-      );
+      return json(await rebuildPublicStats(env), 200, env);
     }
   } catch (error) {
-  return json({
-    message: error.message,
-    stack: error.stack
-  }, 500, env);
-}
+    console.error("public-stats error:", error.message);
+    return json({ error: "Could not load public stats." }, 500, env);
+  }
 }
 
 // ---------------------------------------------------------------
