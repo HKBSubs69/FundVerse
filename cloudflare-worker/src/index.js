@@ -251,7 +251,7 @@ function isCounted(status) {
 
 function isValidDonationAmount(amount) {
   const numericAmount = Number(amount);
-  return Number.isFinite(numericAmount) && numericAmount > 0 && numericAmount <= 1000000;
+  return Number.isFinite(numericAmount) && numericAmount > 0;
 }
 
 async function rebuildPublicStats(env) {
