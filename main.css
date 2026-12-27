@@ -124,6 +124,18 @@ input, select, button {
 input, select { background: #1d1d1d; color: #fff; }
 input::placeholder { color: #8b8b8b; }
 
+.payment-method-display {
+  width: 92%;
+  max-width: 420px;
+  margin: 8px auto;
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: #1d1d1d;
+  color: #fff;
+  font-size: 1rem;
+  text-align: left;
+}
+
 /* Contribute button */
 button {
   background: #ff1e1e;

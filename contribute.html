@@ -70,9 +70,10 @@
         <input type="number" id="amount" placeholder="Donation Amount (₹)" required min="1" />
 
         <label for="payment-method">Payment Method</label>
-        <select id="payment-method" required>
-          <option value="cashfree" selected>Pay securely with Cashfree</option>
-        </select>
+        <input type="hidden" id="payment-method" value="cashfree" />
+        <div class="payment-method-display" role="status" aria-label="Selected payment method">
+          Pay securely with Cashfree
+        </div>
         <p id="cashfree-hint">🔒 Cashfree supports UPI, credit/debit cards, net banking, and other payment options enabled for your account. Available options may vary at checkout.</p>
 
         <!-- Google reCAPTCHA added -->
