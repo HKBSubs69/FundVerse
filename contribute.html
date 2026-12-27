@@ -13,7 +13,6 @@
   <meta property="og:type" content="website" />
   <link rel="stylesheet" href="main.css" />
   <!-- QR lib (global) — must load BEFORE main.js -->
-  <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.1/build/qrcode.min.js"></script>
   <!-- Cashfree Checkout JS SDK -->
   <script src="https://sdk.cashfree.com/js/v3/cashfree.js"></script>
 </head>
@@ -66,36 +65,15 @@
           </select>
           <input type="tel" id="phone" placeholder="Mobile Number" style="flex:1;" />
         </div>
-        <small id="phone-hint">💡 Required for online (Cashfree) payment; optional for Manual UPI.</small>
+        <small id="phone-hint">Required for secure Cashfree checkout.</small>
 
         <input type="number" id="amount" placeholder="Donation Amount (₹)" required min="1" />
 
         <label for="payment-method">Payment Method</label>
         <select id="payment-method" required>
-          <option value="">Select Payment Method</option>
-          <option value="cashfree">Pay Online (Cashfree)</option>
-          <option value="manual-upi">Manual UPI</option>
+          <option value="cashfree" selected>Pay securely with Cashfree</option>
         </select>
-
-        <div id="manual-upi-fields" class="hidden">
-          <label for="payment-option">Payment Option</label>
-          <select id="payment-option">
-            <option value="">Select Option</option>
-            <option value="upi-id">UPI ID</option>
-            <option value="upi-qr">UPI QR</option>
-          </select>
-
-          <div id="upi-display" class="hidden" aria-hidden="true">
-            <p id="upi-text" class="clickable" role="button" tabindex="0"></p>
-            <canvas id="upi-qr" width="220" height="220" style="display:none;"></canvas>
-          </div>
-
-          <label for="txnId">Transaction ID (After Payment)</label>
-          <input type="text" id="txnId" placeholder="Enter Transaction ID" />
-          <small id="txn-hint">💡 Find your Transaction ID in your UPI payment history.</small>
-        </div>
-
-        <p id="cashfree-hint" class="hidden">🔒 You'll be redirected to a secure Cashfree checkout to complete your payment.</p>
+        <p id="cashfree-hint">🔒 Cashfree supports UPI, credit/debit cards, net banking, and other payment options enabled for your account. Available options may vary at checkout.</p>
 
         <!-- Google reCAPTCHA added -->
         <div class="g-recaptcha" data-sitekey="6LfbW_wrAAAAAKjvTI2I__UrtZfd1pvJHMcbEc94"></div>

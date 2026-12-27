@@ -36,16 +36,10 @@ async function callWorker(path, payload, method = "POST") {
 
 // --- Constants ---
 const goalAmount = 20000;
-const upiID = "hkbsubs@upi";
 // Set to "production" only after your Worker is deployed with
 // CASHFREE_ENV=production and live Cashfree keys.
 const CASHFREE_MODE = "production";
 const PENDING_KEY = "fundverse_pending_order";
-
-// --- Load QRCode Library ---
-const qrScript = document.createElement("script");
-qrScript.src = "https://cdn.jsdelivr.net/npm/qrcode@1.5.3/build/qrcode.min.js";
-document.head.appendChild(qrScript);
 
 // --- Loader Sentences ---
 const lines = [
@@ -97,14 +91,8 @@ document.addEventListener("DOMContentLoaded", () => {
   const form = document.getElementById("donationForm");
   const progressBar = document.getElementById("progress-bar");
   const raisedAmount = document.getElementById("raised-amount");
-  const upiDisplay = document.getElementById("upi-display");
-  const upiText = document.getElementById("upi-text");
-  const qrCanvas = document.getElementById("upi-qr");
-  const paymentOption = document.getElementById("payment-option");
   const paymentMethod = document.getElementById("payment-method");
-  const manualUpiFields = document.getElementById("manual-upi-fields");
   const cashfreeHint = document.getElementById("cashfree-hint");
-  const txnIdInput = document.getElementById("txnId");
   const phoneInput = document.getElementById("phone");
   const countryCodeSelect = document.getElementById("country-code");
   const consentCheckbox = document.getElementById("consent-checkbox");
@@ -127,70 +115,13 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  // --- Toggle Payment Method Fields ---
+  // Cashfree is the only public payment method. Its checkout presents
+  // the available UPI, card, net-banking, and other enabled options.
   if (paymentMethod) {
-    paymentMethod.addEventListener("change", (e) => {
-      const method = e.target.value;
-
-      if (method === "manual-upi") {
-        manualUpiFields.classList.remove("hidden");
-        cashfreeHint.classList.add("hidden");
-        txnIdInput.setAttribute("required", "required");
-        phoneInput.removeAttribute("required");
-        contributeBtn.textContent = "Contribute";
-      } else if (method === "cashfree") {
-        manualUpiFields.classList.add("hidden");
-        upiDisplay.classList.add("hidden");
-        cashfreeHint.classList.remove("hidden");
-        txnIdInput.removeAttribute("required");
-        phoneInput.setAttribute("required", "required");
-        contributeBtn.textContent = "Proceed to Payment";
-      } else {
-        manualUpiFields.classList.add("hidden");
-        cashfreeHint.classList.add("hidden");
-        txnIdInput.removeAttribute("required");
-        phoneInput.removeAttribute("required");
-        contributeBtn.textContent = "Contribute";
-      }
-    });
-  }
-
-  // --- Handle Manual UPI Option Change (unchanged behaviour) ---
-  if (paymentOption) {
-    paymentOption.addEventListener("change", async (e) => {
-      const option = e.target.value;
-      const amount = document.getElementById("amount").value.trim();
-
-      if (!amount || amount <= 0) {
-        alert("Please enter a valid amount first.");
-        e.target.value = "";
-        return;
-      }
-
-      upiDisplay.classList.remove("hidden");
-
-      await new Promise((resolve) => {
-        if (window.QRCode) resolve();
-        else qrScript.onload = resolve;
-      });
-
-      const qrData = `upi://pay?pa=${upiID}&pn=FundVerse&am=${amount}&cu=INR`;
-
-      if (option === "upi-id") {
-        qrCanvas.style.display = "none";
-        upiText.style.display = "block";
-        upiText.innerHTML = `
-          <strong>Send Payment To:</strong><br>
-          <span style="color:#3b82f6;font-weight:600;">${upiID}</span>`;
-        upiText.onclick = () => (window.location.href = qrData);
-      } else if (option === "upi-qr") {
-        upiText.textContent = "Scan this QR to Pay:";
-        qrCanvas.style.display = "block";
-        const ctx = qrCanvas.getContext("2d");
-        ctx.clearRect(0, 0, qrCanvas.width, qrCanvas.height);
-        QRCode.toCanvas(qrCanvas, qrData, { width: 200 });
-      }
-    });
+    paymentMethod.value = "cashfree";
+    if (cashfreeHint) cashfreeHint.classList.remove("hidden");
+    if (phoneInput) phoneInput.setAttribute("required", "required");
+    if (contributeBtn) contributeBtn.textContent = "Proceed to Payment";
   }
 
   // --- Handle Form Submission ---
@@ -227,37 +158,6 @@ document.addEventListener("DOMContentLoaded", () => {
       // multiple countries with differing local number lengths.
       if (phoneRaw && !/^[0-9]{6,15}$/.test(phoneRaw)) {
         alert("Please enter a valid mobile number (digits only).");
-        return;
-      }
-
-      if (method === "manual-upi") {
-        const txnID = txnIdInput.value.trim();
-        if (!txnID) {
-          alert("Please enter your Transaction ID.");
-          return;
-        }
-
-        try {
-          await callWorker("/submit-manual-upi", {
-            name,
-            email,
-            countryCode,
-            phone: phoneRaw,
-            amount,
-            txnID,
-            consentAccepted: true,
-            recaptchaToken: recaptchaResponse,
-          });
-          alert("🎉 Thank you for your contribution! Your contribution will reflect shortly.");
-          form.reset();
-          upiDisplay.classList.add("hidden");
-          manualUpiFields.classList.add("hidden");
-          if (window.grecaptcha) window.grecaptcha.reset();
-          updateProgress(); // Update progress bar after successful submission
-        } catch (error) {
-          console.error("Error adding donation:", error);
-          alert(error.message || "Something went wrong. Try again!");
-        }
         return;
       }
 
