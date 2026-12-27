@@ -249,13 +249,21 @@ function isCounted(status) {
   return status === "SUCCESS" || status === "confirmed";
 }
 
+function isValidDonationAmount(amount) {
+  const numericAmount = Number(amount);
+  return Number.isFinite(numericAmount) && numericAmount > 0 && numericAmount <= 1000000;
+}
+
 async function rebuildPublicStats(env) {
   const allDonations = await firestoreQuery(env, COLLECTION);
   let totalRaised = 0;
   let contributorCount = 0;
 
   for (const donation of allDonations) {
-    if (!donation.fields.status || isCounted(donation.fields.status)) {
+    if (
+      isValidDonationAmount(donation.fields.amount) &&
+      (!donation.fields.status || isCounted(donation.fields.status))
+    ) {
       totalRaised += Number(donation.fields.amount) || 0;
       contributorCount += 1;
     }
@@ -441,7 +449,7 @@ async function handleCreateOrder(req, env) {
   const body = await req.json().catch(() => ({}));
   const { name, email, countryCode, phone, amount, consentAccepted, recaptchaToken } = body;
 
-  if (!name || !email || !amount || Number(amount) <= 0) {
+  if (!name || !email || !isValidDonationAmount(amount)) {
     return json({ error: "Missing or invalid donation details." }, 400, env);
   }
   if (!consentAccepted) {
@@ -572,7 +580,7 @@ async function handleManualUpiSubmission(req, env) {
   const body = await req.json().catch(() => ({}));
   const { name, email, phone, countryCode, amount, txnID, consentAccepted, recaptchaToken } = body;
 
-  if (!name || !email || !amount || Number(amount) <= 0 || !txnID) {
+  if (!name || !email || !isValidDonationAmount(amount) || !txnID) {
     return json({ error: "Missing or invalid donation details." }, 400, env);
   }
   if (!consentAccepted) {
