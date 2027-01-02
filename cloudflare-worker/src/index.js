@@ -412,7 +412,7 @@ async function createCashfreeOrder(env, { orderId, amount, name, email, phone })
         customer_phone: phone,
       },
       order_meta: {
-        return_url: `${env.SITE_URL}/index.html?order_id={order_id}`,
+        return_url: `${env.SITE_URL}/contribute.html?order_id={order_id}`,
       },
     }),
   });
@@ -629,7 +629,9 @@ async function handleCreateOrder(req, env) {
 async function handleVerifyPayment(req, env) {
   const body = await req.json().catch(() => ({}));
   const { orderId } = body;
-  if (!orderId) return json({ error: "Missing orderId." }, 400, env);
+  if (typeof orderId !== "string" || !/^fv_\d+_[a-f0-9]{8}$/.test(orderId)) {
+    return json({ error: "Invalid orderId." }, 400, env);
+  }
 
   try {
     const status = await fetchAndRecordOrderStatus(env, orderId);
@@ -690,7 +692,8 @@ async function handleWebhook(req, env) {
   // Cashfree can retry webhooks. Only acknowledge an existing event once
   // it is COMPLETED; an in-flight/stale reservation must remain retryable.
   const paymentId = payload?.data?.payment?.cf_payment_id;
-  const eventId = orderId + "_" + (paymentId || timestamp);
+  const eventType = typeof payload?.type === "string" ? payload.type : "PAYMENT_EVENT";
+  const eventId = orderId + "_" + eventType + "_" + (paymentId || timestamp);
   const eventPath = WEBHOOK_EVENTS + "/" + eventId;
   let createResp = await firestoreCreate(env, WEBHOOK_EVENTS, eventId, {
     orderId,
