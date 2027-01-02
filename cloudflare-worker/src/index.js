@@ -200,6 +200,43 @@ async function firestoreCreate(env, collectionPath, docId, data) {
   return resp; // caller checks resp.ok / resp.status === 409
 }
 
+// Applies an update only if the donation has not changed since it was read.
+// This makes status transitions safe when webhook and return-page verification race.
+async function firestoreCompareAndSet(env, path, data, updateTime) {
+  if (!updateTime) throw new Error("Firestore document updateTime is missing.");
+  const token = await getAccessToken(env);
+  const query = new URLSearchParams();
+  for (const key of Object.keys(data)) query.append("updateMask.fieldPaths", key);
+  query.set("currentDocument.updateTime", updateTime);
+
+  const resp = await fetch(
+    firestoreBaseUrl(env) + "/" + path + "?" + query.toString(),
+    {
+      method: "PATCH",
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      body: JSON.stringify({ fields: toFirestoreFields(data) }),
+    }
+  );
+
+  if (resp.ok) return true;
+  const details = await resp.text();
+  if (resp.status === 409 || details.includes("FAILED_PRECONDITION")) return false;
+  throw new Error("Firestore conditional update failed: " + details);
+}
+
+// Deletes a webhook ledger entry when processing fails, allowing Cashfree
+// to retry the same event instead of treating a failed attempt as complete.
+async function firestoreDelete(env, path) {
+  const token = await getAccessToken(env);
+  const resp = await fetch(firestoreBaseUrl(env) + "/" + path, {
+    method: "DELETE",
+    headers: { Authorization: "Bearer " + token },
+  });
+  if (!resp.ok && resp.status !== 404) {
+    throw new Error("Firestore DELETE " + path + " failed: " + await resp.text());
+  }
+}
+
 // Adds a doc with an auto-generated ID
 async function firestoreAdd(env, collectionPath, data) {
   const token = await getAccessToken(env);
@@ -234,12 +271,28 @@ async function firestoreSet(env, path, data) {
 // Queries documents in a collection
 async function firestoreQuery(env, collectionPath) {
   const token = await getAccessToken(env);
-  const resp = await fetch(`${firestoreBaseUrl(env)}/${collectionPath}`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!resp.ok) throw new Error(`Firestore QUERY ${collectionPath} failed: ${await resp.text()}`);
-  const data = await resp.json();
-  return (data.documents || []).map(doc => ({ id: doc.name.split('/').pop(), fields: fromFirestoreFields(doc.fields) }));
+  const documents = [];
+  let pageToken = null;
+
+  do {
+    const query = new URLSearchParams({ pageSize: "1000" });
+    if (pageToken) query.set("pageToken", pageToken);
+    const resp = await fetch(
+      firestoreBaseUrl(env) + "/" + collectionPath + "?" + query.toString(),
+      { headers: { Authorization: "Bearer " + token } }
+    );
+    if (!resp.ok) {
+      throw new Error("Firestore QUERY " + collectionPath + " failed: " + await resp.text());
+    }
+    const data = await resp.json();
+    documents.push(...(data.documents || []));
+    pageToken = data.nextPageToken || null;
+  } while (pageToken);
+
+  return documents.map((doc) => ({
+    id: doc.name.split("/").pop(),
+    fields: fromFirestoreFields(doc.fields),
+  }));
 }
 
 // ---------------------------------------------------------------
@@ -359,7 +412,7 @@ async function createCashfreeOrder(env, { orderId, amount, name, email, phone })
         customer_phone: phone,
       },
       order_meta: {
-        return_url: `${env.SITE_URL}/index.html?order_id={order_id}`,
+        return_url: `${env.SITE_URL}/contribute.html?order_id={order_id}`,
       },
     }),
   });
@@ -368,45 +421,119 @@ async function createCashfreeOrder(env, { orderId, amount, name, email, phone })
 }
 
 async function getCashfreeOrderStatus(env, orderId) {
-  const resp = await fetch(`${cashfreeBaseUrl(env)}/orders/${orderId}`, {
+  const resp = await fetch(cashfreeBaseUrl(env) + "/orders/" + encodeURIComponent(orderId), {
     headers: cashfreeHeaders(env),
   });
-  if (!resp.ok) throw new Error(`Cashfree get order failed: ${await resp.text()}`);
+  if (!resp.ok) throw new Error("Cashfree get order failed: " + await resp.text());
   return resp.json();
+}
+
+// An order can remain ACTIVE briefly even when one of its payment attempts
+// has already succeeded. Read the individual attempts as Cashfree recommends.
+async function getCashfreePayments(env, orderId) {
+  const resp = await fetch(
+    cashfreeBaseUrl(env) + "/orders/" + encodeURIComponent(orderId) + "/payments",
+    { headers: cashfreeHeaders(env) }
+  );
+  if (!resp.ok) throw new Error("Cashfree get payments failed: " + await resp.text());
+  const payments = await resp.json();
+  if (!Array.isArray(payments)) {
+    throw new Error("Cashfree get payments returned an unexpected response.");
+  }
+  return payments;
 }
 
 // ---------------------------------------------------------------
 // Shared: verify with Cashfree, write Firestore, keep totals in sync
 // ---------------------------------------------------------------
 async function fetchAndRecordOrderStatus(env, orderId) {
-  const docPath = `${COLLECTION}/${orderId}`;
-  const before = await firestoreGet(env, docPath);
-  const beforeStatus = before?.fields?.status || null;
-  const amount = before?.fields?.amount || 0;
+  const docPath = COLLECTION + "/" + orderId;
+  let current = await firestoreGet(env, docPath);
+  if (!current) throw new Error("Donation record not found for this order.");
+
+  const amount = Number(current.fields?.amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error("Donation record has an invalid amount.");
+  }
 
   const order = await getCashfreeOrderStatus(env, orderId);
   const raw = order.order_status; // ACTIVE | PAID | EXPIRED | TERMINATED
-
-  let status = "PENDING";
-  if (raw === "PAID") status = "SUCCESS";
-  else if (raw === "EXPIRED" || raw === "TERMINATED") status = "FAILED";
-
-  await firestoreSet(env, docPath, {
-    status,
-    orderStatusRaw: raw,
-    verifiedAt: new Date().toISOString(), // Add verifiedAt for consistency
-  });
-
-  const wasCounted = isCounted(beforeStatus);
-  const isNowCounted = isCounted(status);
-
-  if (wasCounted !== isNowCounted) {
-    const amountDelta = isNowCounted ? Number(amount) : -Number(amount);
-    const countDelta = isNowCounted ? 1 : -1;
-    await updatePublicStats(env, amountDelta, countDelta);
+  let payments = [];
+  let paymentLookupAvailable = true;
+  try {
+    payments = await getCashfreePayments(env, orderId);
+  } catch (error) {
+    paymentLookupAvailable = false;
+    console.warn("Cashfree payment-attempt lookup failed:", error.message);
   }
 
-  return status;
+  const toPaise = (value) => Math.round(Number(value) * 100);
+  const expectedPaise = toPaise(amount);
+  const orderMatches =
+    order.order_id === orderId &&
+    Number.isFinite(Number(order.order_amount)) &&
+    toPaise(order.order_amount) === expectedPaise &&
+    (order.order_currency || "INR") === "INR";
+
+  const successfulPayment = payments.find((payment) => {
+    const paymentAmount = payment?.order_amount;
+    const paymentCurrency = payment?.order_currency || payment?.payment_currency;
+    return payment?.order_id === orderId &&
+      payment?.payment_status === "SUCCESS" &&
+      paymentAmount !== undefined &&
+      Number.isFinite(Number(paymentAmount)) &&
+      toPaise(paymentAmount) === expectedPaise &&
+      (paymentCurrency || "INR") === "INR";
+  });
+
+  const update = {
+    orderStatusRaw: raw,
+    paymentStatuses: payments.map((payment) => payment.payment_status || "UNKNOWN"),
+    paymentLookupAvailable,
+    verifiedAt: new Date().toISOString(),
+  };
+  if (successfulPayment) {
+    if (successfulPayment.cf_payment_id !== undefined && successfulPayment.cf_payment_id !== null) {
+      update.cfPaymentId = String(successfulPayment.cf_payment_id);
+    }
+    update.paymentGroup = successfulPayment.payment_group || null;
+    update.paymentMessage = successfulPayment.payment_message || null;
+    update.paymentCompletionTime = successfulPayment.payment_completion_time || null;
+  }
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const beforeStatus = current.fields?.status || null;
+    let status = "PENDING";
+    if (isCounted(beforeStatus)) {
+      status = beforeStatus;
+    } else if (successfulPayment || (raw === "PAID" && orderMatches)) {
+      status = "SUCCESS";
+    } else if (raw === "EXPIRED" || raw === "TERMINATED") {
+      status = "FAILED";
+    }
+
+    const applied = await firestoreCompareAndSet(
+      env, docPath, { ...update, status }, current.raw?.updateTime
+    );
+    if (applied) {
+      const wasCounted = isCounted(beforeStatus);
+      const isNowCounted = isCounted(status);
+      if (wasCounted !== isNowCounted) {
+        const amountDelta = isNowCounted ? amount : -amount;
+        const countDelta = isNowCounted ? 1 : -1;
+        await updatePublicStats(env, amountDelta, countDelta);
+      }
+      return status;
+    }
+
+    current = await firestoreGet(env, docPath);
+    if (!current) throw new Error("Donation record disappeared during verification.");
+    if (Number(current.fields?.amount) !== amount) {
+      throw new Error("Donation amount changed during payment verification.");
+    }
+  }
+
+  throw new Error("Donation changed repeatedly during verification; retry the request.");
 }
 
 // ---------------------------------------------------------------
@@ -502,7 +629,9 @@ async function handleCreateOrder(req, env) {
 async function handleVerifyPayment(req, env) {
   const body = await req.json().catch(() => ({}));
   const { orderId } = body;
-  if (!orderId) return json({ error: "Missing orderId." }, 400, env);
+  if (typeof orderId !== "string" || !/^fv_\d+_[a-f0-9]{8}$/.test(orderId)) {
+    return json({ error: "Invalid orderId." }, 400, env);
+  }
 
   try {
     const status = await fetchAndRecordOrderStatus(env, orderId);
@@ -522,22 +651,29 @@ async function handleWebhook(req, env) {
     return json({ error: "Missing signature headers" }, 400, env);
   }
 
-  const ageSeconds = Math.abs(Date.now() / 1000 - Number(timestamp));
-  if (!Number.isFinite(ageSeconds) || ageSeconds > 600) {
-    return json({ error: "Stale request" }, 401, env);
+  // Verify the signature over the exact raw body. Do not reject delayed
+  // deliveries based on header age; Cashfree may retry webhook delivery.
+  let signatureValid = false;
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(env.CASHFREE_SECRET_KEY),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["verify"]
+    );
+    const signatureBytes = Uint8Array.from(atob(signature), (char) => char.charCodeAt(0));
+    signatureValid = await crypto.subtle.verify(
+      "HMAC",
+      key,
+      signatureBytes,
+      new TextEncoder().encode(timestamp + rawBody)
+    );
+  } catch (error) {
+    console.warn("Cashfree webhook signature could not be decoded:", error.message);
   }
 
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(env.CASHFREE_SECRET_KEY),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const sigBuffer = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(timestamp + rawBody));
-  const expectedStd = btoa(String.fromCharCode(...new Uint8Array(sigBuffer)));
-
-  if (signature !== expectedStd) {
+  if (!signatureValid) {
     return json({ error: "Invalid signature" }, 401, env);
   }
 
@@ -549,28 +685,63 @@ async function handleWebhook(req, env) {
   }
 
   const orderId = payload?.data?.order?.order_id;
-  if (!orderId) return json({ error: "Missing order_id" }, 400, env);
+  if (typeof orderId !== "string" || !/^fv_\d+_[a-f0-9]{8}$/.test(orderId)) {
+    return json({ error: "Invalid order_id" }, 400, env);
+  }
 
-  // Idempotency: creating this doc fails with 409 if the exact same
-  // event was already delivered, so duplicate webhook deliveries are
-  // detected and skipped without touching the donation record again.
-  const eventId = `${orderId}_${timestamp}`;
-  const createResp = await firestoreCreate(env, WEBHOOK_EVENTS, eventId, {
+  // Cashfree can retry webhooks. Only acknowledge an existing event once
+  // it is COMPLETED; an in-flight/stale reservation must remain retryable.
+  const paymentId = payload?.data?.payment?.cf_payment_id;
+  const eventType = typeof payload?.type === "string" ? payload.type : "PAYMENT_EVENT";
+  const eventId = orderId + "_" + eventType + "_" + (paymentId || timestamp);
+  const eventPath = WEBHOOK_EVENTS + "/" + eventId;
+  let createResp = await firestoreCreate(env, WEBHOOK_EVENTS, eventId, {
     orderId,
+    status: "PROCESSING",
+    processingStartedAt: new Date().toISOString(),
     receivedAt: new Date().toISOString(),
   });
 
   if (createResp.status === 409) {
-    return json({ status: "already processed" }, 200, env);
+    const existing = await firestoreGet(env, eventPath);
+    if (existing?.fields?.status === "COMPLETED") {
+      return json({ status: "already processed" }, 200, env);
+    }
+
+    const startedAt = Date.parse(existing?.fields?.processingStartedAt || existing?.fields?.receivedAt || "");
+    const reservationIsFresh = Number.isFinite(startedAt) && Date.now() - startedAt < 5 * 60 * 1000;
+    if (reservationIsFresh) {
+      return json({ error: "Webhook event is still processing; retry later." }, 503, env);
+    }
+
+    // Recover a reservation left behind by a crashed Worker execution.
+    await firestoreDelete(env, eventPath);
+    createResp = await firestoreCreate(env, WEBHOOK_EVENTS, eventId, {
+      orderId,
+      status: "PROCESSING",
+      processingStartedAt: new Date().toISOString(),
+      receivedAt: new Date().toISOString(),
+    });
   }
   if (!createResp.ok) {
     console.error("WebhookEvents write failed:", await createResp.text());
+    return json({ error: "Could not reserve webhook event" }, 500, env);
   }
 
   try {
-    await fetchAndRecordOrderStatus(env, orderId);
-    return json({ status: "ok" }, 200, env);
+    const status = await fetchAndRecordOrderStatus(env, orderId);
+    await firestoreSet(env, eventPath, {
+      status: "COMPLETED",
+      paymentStatus: status,
+      processedAt: new Date().toISOString(),
+    });
+    return json({ status: "ok", paymentStatus: status }, 200, env);
   } catch (err) {
+    try {
+      await firestoreDelete(env, eventPath);
+    } catch (cleanupError) {
+      console.error("Webhook event cleanup failed:", cleanupError.message);
+    }
     console.error("webhook processing error:", err.message);
     return json({ error: "Webhook processing failed" }, 500, env);
   }

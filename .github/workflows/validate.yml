@@ -1,0 +1,21 @@
+name: Validate FundVerse
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Check Cloudflare Worker syntax
+        run: node --check cloudflare-worker/src/index.js
+      - name: Check Firebase Functions syntax
+        run: node --check functions/index.js
+      - name: Check browser module syntax
+        run: node --input-type=module --check < main.js
