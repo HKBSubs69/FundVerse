@@ -144,8 +144,8 @@ exports.verifyCashfreePayment = onCall(
   { secrets: [CASHFREE_APP_ID, CASHFREE_SECRET_KEY] },
   async (request) => {
     const { orderId } = request.data || {};
-    if (!orderId) {
-      throw new HttpsError("invalid-argument", "Missing orderId.");
+    if (typeof orderId !== "string" || !/^fv_\d+_[a-f0-9]{8}$/.test(orderId)) {
+      throw new HttpsError("invalid-argument", "Invalid orderId.");
     }
 
     try {
@@ -177,22 +177,19 @@ exports.cashfreeWebhook = onRequest(
         return;
       }
 
-      // Reject stale/replayed requests — a captured, valid-signature
-      // webhook older than 10 minutes is refused even though the
-      // signature itself still checks out.
-      const ageSeconds = Math.abs(Date.now() / 1000 - Number(timestamp));
-      if (!Number.isFinite(ageSeconds) || ageSeconds > 600) {
-        console.warn("Cashfree webhook timestamp too old — rejecting (possible replay).");
-        res.status(401).send("Stale request");
-        return;
-      }
+      // Delayed webhook retries remain valid when their HMAC signature matches.
 
       const expected = crypto
         .createHmac("sha256", CASHFREE_SECRET_KEY.value())
         .update(timestamp + rawBody)
         .digest("base64");
 
-      if (expected !== signature) {
+      const expectedBuffer = Buffer.from(expected, "base64");
+      const receivedBuffer = Buffer.from(signature, "base64");
+      if (
+        expectedBuffer.length !== receivedBuffer.length ||
+        !crypto.timingSafeEqual(expectedBuffer, receivedBuffer)
+      ) {
         console.warn("Cashfree webhook signature mismatch — rejecting.");
         res.status(401).send("Invalid signature");
         return;
@@ -204,31 +201,58 @@ exports.cashfreeWebhook = onRequest(
         return;
       }
 
-      // Explicit duplicate-delivery guard: Cashfree (like most
-      // webhook providers) may deliver the same event more than
-      // once. Record each unique (orderId, timestamp) pair once via
-      // a transactional create — a second delivery of the exact same
-      // event hits "already exists" and is skipped without touching
-      // the donation record again.
-      const eventId = `${orderId}_${timestamp}`;
-      const eventRef = db.collection("WebhookEvents").doc(eventId);
-      const alreadyProcessed = await db.runTransaction(async (tx) => {
-        const snap = await tx.get(eventRef);
-        if (snap.exists) return true;
-        tx.set(eventRef, {
-          orderId,
-          receivedAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
-        return false;
-      });
-
-      if (alreadyProcessed) {
-        res.status(200).send("Already processed");
+      if (typeof orderId !== "string" || !/^fv_\d+_[a-f0-9]{8}$/.test(orderId)) {
+        res.status(400).send("Invalid order_id");
         return;
       }
 
-      await fetchAndRecordOrderStatus(orderId);
-      res.status(200).send("OK");
+      const paymentId = req.body?.data?.payment?.cf_payment_id;
+      const eventType = typeof req.body?.type === "string" ? req.body.type : "PAYMENT_EVENT";
+      const eventId = orderId + "_" + eventType + "_" + (paymentId || timestamp);
+      const eventRef = db.collection("WebhookEvents").doc(eventId);
+      const reservation = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(eventRef);
+        if (snap.exists && snap.data()?.status === "COMPLETED") return "COMPLETED";
+
+        const startedAt = snap.exists
+          ? snap.data()?.processingStartedAt?.toDate?.()?.getTime()
+          : null;
+        if (snap.exists && Number.isFinite(startedAt) && Date.now() - startedAt < 5 * 60 * 1000) {
+          return "PROCESSING";
+        }
+
+        tx.set(eventRef, {
+          orderId,
+          status: "PROCESSING",
+          processingStartedAt: admin.firestore.FieldValue.serverTimestamp(),
+          receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+        return "RESERVED";
+      });
+
+      if (reservation === "COMPLETED") {
+        res.status(200).send("Already processed");
+        return;
+      }
+      if (reservation === "PROCESSING") {
+        res.status(503).send("Webhook event is still processing; retry later.");
+        return;
+      }
+
+      try {
+        const status = await fetchAndRecordOrderStatus(orderId);
+        await eventRef.set({
+          status: "COMPLETED",
+          paymentStatus: status,
+          processedAt: admin.firestore.FieldValue.serverTimestamp(),
+        }, { merge: true });
+        res.status(200).send("OK");
+      } catch (processingError) {
+        await eventRef.delete().catch((deleteError) => {
+          console.error("Could not release webhook reservation:", deleteError.message);
+        });
+        throw processingError;
+      }
     } catch (err) {
       console.error("cashfreeWebhook error:", err.message);
       res.status(500).send("Webhook processing failed");
@@ -243,27 +267,77 @@ exports.cashfreeWebhook = onRequest(
  * from client-supplied claims.
  */
 async function fetchAndRecordOrderStatus(orderId) {
-  const response = await axios.get(`${getBaseUrl()}/orders/${orderId}`, {
-    headers: cashfreeHeaders(CASHFREE_APP_ID.value(), CASHFREE_SECRET_KEY.value()),
-  });
+  const headers = cashfreeHeaders(CASHFREE_APP_ID.value(), CASHFREE_SECRET_KEY.value());
+  const base = getBaseUrl() + "/orders/" + encodeURIComponent(orderId);
+  const [orderResponse, paymentsResponse] = await Promise.all([
+    axios.get(base, { headers }),
+    axios.get(base + "/payments", { headers }),
+  ]);
 
-  const orderStatus = response.data.order_status; // ACTIVE | PAID | EXPIRED | TERMINATED
+  const order = orderResponse.data;
+  const payments = Array.isArray(paymentsResponse.data) ? paymentsResponse.data : [];
   const docRef = db.collection(COLLECTION).doc(orderId);
+  const expectedOrder = await docRef.get();
+  if (!expectedOrder.exists) throw new Error("Donation record not found for this order.");
 
-  let status = "PENDING";
-  if (orderStatus === "PAID") status = "SUCCESS";
-  else if (orderStatus === "EXPIRED" || orderStatus === "TERMINATED") status = "FAILED";
+  const amount = Number(expectedOrder.data().amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error("Donation record has an invalid amount.");
+  }
 
-  await docRef.set(
-    {
-      status,
-      orderStatusRaw: orderStatus,
-      verifiedAt: admin.firestore.FieldValue.serverTimestamp(),
-    },
-    { merge: true }
+  const toPaise = (value) => Math.round(Number(value) * 100);
+  const expectedPaise = toPaise(amount);
+  const orderMatches =
+    order.order_id === orderId &&
+    Number.isFinite(Number(order.order_amount)) &&
+    toPaise(order.order_amount) === expectedPaise &&
+    (order.order_currency || "INR") === "INR";
+
+  const successfulPayment = payments.find((payment) =>
+    payment?.order_id === orderId &&
+    payment?.payment_status === "SUCCESS" &&
+    Number.isFinite(Number(payment.order_amount)) &&
+    toPaise(payment.order_amount) === expectedPaise &&
+    (payment.order_currency || payment.payment_currency || "INR") === "INR"
   );
 
-  return status;
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(docRef);
+    if (!snap.exists) throw new Error("Donation record disappeared during verification.");
+    const current = snap.data();
+    if (Number(current.amount) !== amount) {
+      throw new Error("Donation amount changed during payment verification.");
+    }
+
+    const previousStatus = current.status || null;
+    let status = "PENDING";
+    if (isCounted(previousStatus)) {
+      status = previousStatus;
+    } else if (successfulPayment || (order.order_status === "PAID" && orderMatches)) {
+      status = "SUCCESS";
+    } else if (order.order_status === "EXPIRED" || order.order_status === "TERMINATED") {
+      status = "FAILED";
+    }
+
+    const update = {
+      status,
+      orderStatusRaw: order.order_status,
+      paymentStatuses: payments.map((payment) => payment.payment_status || "UNKNOWN"),
+      paymentLookupAvailable: true,
+      verifiedAt: admin.firestore.FieldValue.serverTimestamp(),
+    };
+    if (successfulPayment) {
+      if (successfulPayment.cf_payment_id !== undefined && successfulPayment.cf_payment_id !== null) {
+        update.cfPaymentId = String(successfulPayment.cf_payment_id);
+      }
+      update.paymentGroup = successfulPayment.payment_group || null;
+      update.paymentMessage = successfulPayment.payment_message || null;
+      update.paymentCompletionTime = successfulPayment.payment_completion_time || null;
+    }
+
+    tx.set(docRef, update, { merge: true });
+    return status;
+  });
 }
 
 // --- Statuses that count toward the public campaign total ---
