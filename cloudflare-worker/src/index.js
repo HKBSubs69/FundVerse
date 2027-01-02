@@ -417,33 +417,43 @@ async function fetchAndRecordOrderStatus(env, orderId) {
     throw new Error("Donation record has an invalid amount.");
   }
 
-  const [order, payments] = await Promise.all([
-    getCashfreeOrderStatus(env, orderId),
-    getCashfreePayments(env, orderId),
-  ]);
+  const order = await getCashfreeOrderStatus(env, orderId);
   const raw = order.order_status; // ACTIVE | PAID | EXPIRED | TERMINATED
+  let payments = [];
+  let paymentLookupAvailable = true;
+  try {
+    payments = await getCashfreePayments(env, orderId);
+  } catch (error) {
+    // A temporary payments-endpoint failure must not block a verified PAID order.
+    paymentLookupAvailable = false;
+    console.warn("Cashfree payment-attempt lookup failed:", error.message);
+  }
 
   const toPaise = (value) => Math.round(Number(value) * 100);
   const expectedPaise = toPaise(amount);
-  const orderAmountMatches =
+  const orderMatches =
+    order.order_id === orderId &&
     Number.isFinite(Number(order.order_amount)) &&
-    toPaise(order.order_amount) === expectedPaise;
-  const orderCurrencyMatches = (order.order_currency || "INR") === "INR";
+    toPaise(order.order_amount) === expectedPaise &&
+    (order.order_currency || "INR") === "INR";
 
-  const successfulPayment = payments.find((payment) =>
-    payment?.order_id === orderId &&
-    payment?.payment_status === "SUCCESS" &&
-    Number.isFinite(Number(payment.order_amount)) &&
-    toPaise(payment.order_amount) === expectedPaise &&
-    (payment.order_currency || payment.payment_currency || "INR") === "INR"
-  );
+  const successfulPayment = payments.find((payment) => {
+    const paymentAmount = payment?.payment_amount ?? payment?.order_amount;
+    const paymentCurrency = payment?.payment_currency || payment?.order_currency;
+    return payment?.order_id === orderId &&
+      payment?.payment_status === "SUCCESS" &&
+      paymentAmount !== undefined &&
+      Number.isFinite(Number(paymentAmount)) &&
+      toPaise(paymentAmount) === expectedPaise &&
+      (paymentCurrency || "INR") === "INR";
+  });
 
   // Prefer the individual successful transaction. Keep PAID as a fallback
   // for the short interval in which Cashfree's payment list may lag.
   let status = "PENDING";
   if (isCounted(beforeStatus)) {
     status = beforeStatus;
-  } else if (successfulPayment || (raw === "PAID" && orderAmountMatches && orderCurrencyMatches)) {
+  } else if (successfulPayment || (raw === "PAID" && orderMatches)) {
     status = "SUCCESS";
   } else if (raw === "EXPIRED" || raw === "TERMINATED") {
     status = "FAILED";
@@ -453,10 +463,13 @@ async function fetchAndRecordOrderStatus(env, orderId) {
     status,
     orderStatusRaw: raw,
     paymentStatuses: payments.map((payment) => payment.payment_status || "UNKNOWN"),
+    paymentLookupAvailable,
     verifiedAt: new Date().toISOString(),
   };
   if (successfulPayment) {
-    update.cfPaymentId = String(successfulPayment.cf_payment_id);
+    if (successfulPayment.cf_payment_id !== undefined && successfulPayment.cf_payment_id !== null) {
+      update.cfPaymentId = String(successfulPayment.cf_payment_id);
+    }
     update.paymentGroup = successfulPayment.payment_group || null;
     update.paymentMessage = successfulPayment.payment_message || null;
     update.paymentCompletionTime = successfulPayment.payment_completion_time || null;
@@ -589,8 +602,12 @@ async function handleWebhook(req, env) {
     return json({ error: "Missing signature headers" }, 400, env);
   }
 
-  const ageSeconds = Math.abs(Date.now() / 1000 - Number(timestamp));
-  if (!Number.isFinite(ageSeconds) || ageSeconds > 600) {
+  // Cashfree sends x-webhook-timestamp as Unix milliseconds.
+  // Accept a 24-hour window so legitimate delayed webhook retries are not rejected.
+  const rawTimestamp = Number(timestamp);
+  const timestampMs = rawTimestamp < 1e12 ? rawTimestamp * 1000 : rawTimestamp;
+  const ageMs = Math.abs(Date.now() - timestampMs);
+  if (!Number.isFinite(timestampMs) || ageMs > 24 * 60 * 60 * 1000) {
     return json({ error: "Stale request" }, 401, env);
   }
 
@@ -616,20 +633,42 @@ async function handleWebhook(req, env) {
   }
 
   const orderId = payload?.data?.order?.order_id;
-  if (!orderId) return json({ error: "Missing order_id" }, 400, env);
+  if (typeof orderId !== "string" || !/^fv_\d+_[a-f0-9]{8}$/.test(orderId)) {
+    return json({ error: "Invalid order_id" }, 400, env);
+  }
 
-  // Reserve the event while processing. If processing fails, delete this
-  // reservation so Cashfree's retry is not incorrectly discarded.
-  const eventId = orderId + "_" + timestamp;
+  // Cashfree can retry webhooks. Only acknowledge an existing event once
+  // it is COMPLETED; an in-flight/stale reservation must remain retryable.
+  const paymentId = payload?.data?.payment?.cf_payment_id;
+  const eventId = orderId + "_" + (paymentId || timestamp);
   const eventPath = WEBHOOK_EVENTS + "/" + eventId;
-  const createResp = await firestoreCreate(env, WEBHOOK_EVENTS, eventId, {
+  let createResp = await firestoreCreate(env, WEBHOOK_EVENTS, eventId, {
     orderId,
     status: "PROCESSING",
+    processingStartedAt: new Date().toISOString(),
     receivedAt: new Date().toISOString(),
   });
 
   if (createResp.status === 409) {
-    return json({ status: "already processed" }, 200, env);
+    const existing = await firestoreGet(env, eventPath);
+    if (existing?.fields?.status === "COMPLETED") {
+      return json({ status: "already processed" }, 200, env);
+    }
+
+    const startedAt = Date.parse(existing?.fields?.processingStartedAt || existing?.fields?.receivedAt || "");
+    const reservationIsFresh = Number.isFinite(startedAt) && Date.now() - startedAt < 5 * 60 * 1000;
+    if (reservationIsFresh) {
+      return json({ error: "Webhook event is still processing; retry later." }, 503, env);
+    }
+
+    // Recover a reservation left behind by a crashed Worker execution.
+    await firestoreDelete(env, eventPath);
+    createResp = await firestoreCreate(env, WEBHOOK_EVENTS, eventId, {
+      orderId,
+      status: "PROCESSING",
+      processingStartedAt: new Date().toISOString(),
+      receivedAt: new Date().toISOString(),
+    });
   }
   if (!createResp.ok) {
     console.error("WebhookEvents write failed:", await createResp.text());
