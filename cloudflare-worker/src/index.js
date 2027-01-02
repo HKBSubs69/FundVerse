@@ -200,6 +200,19 @@ async function firestoreCreate(env, collectionPath, docId, data) {
   return resp; // caller checks resp.ok / resp.status === 409
 }
 
+// Deletes a webhook ledger entry when processing fails, allowing Cashfree
+// to retry the same event instead of treating a failed attempt as complete.
+async function firestoreDelete(env, path) {
+  const token = await getAccessToken(env);
+  const resp = await fetch(firestoreBaseUrl(env) + "/" + path, {
+    method: "DELETE",
+    headers: { Authorization: "Bearer " + token },
+  });
+  if (!resp.ok && resp.status !== 404) {
+    throw new Error("Firestore DELETE " + path + " failed: " + await resp.text());
+  }
+}
+
 // Adds a doc with an auto-generated ID
 async function firestoreAdd(env, collectionPath, data) {
   const token = await getAccessToken(env);
@@ -368,40 +381,94 @@ async function createCashfreeOrder(env, { orderId, amount, name, email, phone })
 }
 
 async function getCashfreeOrderStatus(env, orderId) {
-  const resp = await fetch(`${cashfreeBaseUrl(env)}/orders/${orderId}`, {
+  const resp = await fetch(cashfreeBaseUrl(env) + "/orders/" + encodeURIComponent(orderId), {
     headers: cashfreeHeaders(env),
   });
-  if (!resp.ok) throw new Error(`Cashfree get order failed: ${await resp.text()}`);
+  if (!resp.ok) throw new Error("Cashfree get order failed: " + await resp.text());
   return resp.json();
+}
+
+// An order can remain ACTIVE briefly even when one of its payment attempts
+// has already succeeded. Read the individual attempts as Cashfree recommends.
+async function getCashfreePayments(env, orderId) {
+  const resp = await fetch(
+    cashfreeBaseUrl(env) + "/orders/" + encodeURIComponent(orderId) + "/payments",
+    { headers: cashfreeHeaders(env) }
+  );
+  if (!resp.ok) throw new Error("Cashfree get payments failed: " + await resp.text());
+  const payments = await resp.json();
+  if (!Array.isArray(payments)) {
+    throw new Error("Cashfree get payments returned an unexpected response.");
+  }
+  return payments;
 }
 
 // ---------------------------------------------------------------
 // Shared: verify with Cashfree, write Firestore, keep totals in sync
 // ---------------------------------------------------------------
 async function fetchAndRecordOrderStatus(env, orderId) {
-  const docPath = `${COLLECTION}/${orderId}`;
+  const docPath = COLLECTION + "/" + orderId;
   const before = await firestoreGet(env, docPath);
-  const beforeStatus = before?.fields?.status || null;
-  const amount = before?.fields?.amount || 0;
+  if (!before) throw new Error("Donation record not found for this order.");
 
-  const order = await getCashfreeOrderStatus(env, orderId);
+  const beforeStatus = before.fields?.status || null;
+  const amount = Number(before.fields?.amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error("Donation record has an invalid amount.");
+  }
+
+  const [order, payments] = await Promise.all([
+    getCashfreeOrderStatus(env, orderId),
+    getCashfreePayments(env, orderId),
+  ]);
   const raw = order.order_status; // ACTIVE | PAID | EXPIRED | TERMINATED
 
-  let status = "PENDING";
-  if (raw === "PAID") status = "SUCCESS";
-  else if (raw === "EXPIRED" || raw === "TERMINATED") status = "FAILED";
+  const toPaise = (value) => Math.round(Number(value) * 100);
+  const expectedPaise = toPaise(amount);
+  const orderAmountMatches =
+    Number.isFinite(Number(order.order_amount)) &&
+    toPaise(order.order_amount) === expectedPaise;
+  const orderCurrencyMatches = (order.order_currency || "INR") === "INR";
 
-  await firestoreSet(env, docPath, {
+  const successfulPayment = payments.find((payment) =>
+    payment?.order_id === orderId &&
+    payment?.payment_status === "SUCCESS" &&
+    Number.isFinite(Number(payment.order_amount)) &&
+    toPaise(payment.order_amount) === expectedPaise &&
+    (payment.order_currency || payment.payment_currency || "INR") === "INR"
+  );
+
+  // Prefer the individual successful transaction. Keep PAID as a fallback
+  // for the short interval in which Cashfree's payment list may lag.
+  let status = "PENDING";
+  if (isCounted(beforeStatus)) {
+    status = beforeStatus;
+  } else if (successfulPayment || (raw === "PAID" && orderAmountMatches && orderCurrencyMatches)) {
+    status = "SUCCESS";
+  } else if (raw === "EXPIRED" || raw === "TERMINATED") {
+    status = "FAILED";
+  }
+
+  const update = {
     status,
     orderStatusRaw: raw,
-    verifiedAt: new Date().toISOString(), // Add verifiedAt for consistency
-  });
+    paymentStatuses: payments.map((payment) => payment.payment_status || "UNKNOWN"),
+    verifiedAt: new Date().toISOString(),
+  };
+  if (successfulPayment) {
+    update.cfPaymentId = String(successfulPayment.cf_payment_id);
+    update.paymentGroup = successfulPayment.payment_group || null;
+    update.paymentMessage = successfulPayment.payment_message || null;
+    update.paymentCompletionTime = successfulPayment.payment_completion_time || null;
+  }
+
+  await firestoreSet(env, docPath, update);
 
   const wasCounted = isCounted(beforeStatus);
   const isNowCounted = isCounted(status);
 
   if (wasCounted !== isNowCounted) {
-    const amountDelta = isNowCounted ? Number(amount) : -Number(amount);
+    const amountDelta = isNowCounted ? amount : -amount;
     const countDelta = isNowCounted ? 1 : -1;
     await updatePublicStats(env, amountDelta, countDelta);
   }
@@ -551,12 +618,13 @@ async function handleWebhook(req, env) {
   const orderId = payload?.data?.order?.order_id;
   if (!orderId) return json({ error: "Missing order_id" }, 400, env);
 
-  // Idempotency: creating this doc fails with 409 if the exact same
-  // event was already delivered, so duplicate webhook deliveries are
-  // detected and skipped without touching the donation record again.
-  const eventId = `${orderId}_${timestamp}`;
+  // Reserve the event while processing. If processing fails, delete this
+  // reservation so Cashfree's retry is not incorrectly discarded.
+  const eventId = orderId + "_" + timestamp;
+  const eventPath = WEBHOOK_EVENTS + "/" + eventId;
   const createResp = await firestoreCreate(env, WEBHOOK_EVENTS, eventId, {
     orderId,
+    status: "PROCESSING",
     receivedAt: new Date().toISOString(),
   });
 
@@ -565,12 +633,23 @@ async function handleWebhook(req, env) {
   }
   if (!createResp.ok) {
     console.error("WebhookEvents write failed:", await createResp.text());
+    return json({ error: "Could not reserve webhook event" }, 500, env);
   }
 
   try {
-    await fetchAndRecordOrderStatus(env, orderId);
-    return json({ status: "ok" }, 200, env);
+    const status = await fetchAndRecordOrderStatus(env, orderId);
+    await firestoreSet(env, eventPath, {
+      status: "COMPLETED",
+      paymentStatus: status,
+      processedAt: new Date().toISOString(),
+    });
+    return json({ status: "ok", paymentStatus: status }, 200, env);
   } catch (err) {
+    try {
+      await firestoreDelete(env, eventPath);
+    } catch (cleanupError) {
+      console.error("Webhook event cleanup failed:", cleanupError.message);
+    }
     console.error("webhook processing error:", err.message);
     return json({ error: "Webhook processing failed" }, 500, env);
   }
