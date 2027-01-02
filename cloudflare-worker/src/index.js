@@ -649,26 +649,29 @@ async function handleWebhook(req, env) {
     return json({ error: "Missing signature headers" }, 400, env);
   }
 
-  // Cashfree sends x-webhook-timestamp as Unix milliseconds.
-  // Accept a 24-hour window so legitimate delayed webhook retries are not rejected.
-  const rawTimestamp = Number(timestamp);
-  const timestampMs = rawTimestamp < 1e12 ? rawTimestamp * 1000 : rawTimestamp;
-  const ageMs = Math.abs(Date.now() - timestampMs);
-  if (!Number.isFinite(timestampMs) || ageMs > 24 * 60 * 60 * 1000) {
-    return json({ error: "Stale request" }, 401, env);
+  // Verify the signature over the exact raw body. Do not reject delayed
+  // deliveries based on header age; Cashfree may retry webhook delivery.
+  let signatureValid = false;
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(env.CASHFREE_SECRET_KEY),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["verify"]
+    );
+    const signatureBytes = Uint8Array.from(atob(signature), (char) => char.charCodeAt(0));
+    signatureValid = await crypto.subtle.verify(
+      "HMAC",
+      key,
+      signatureBytes,
+      new TextEncoder().encode(timestamp + rawBody)
+    );
+  } catch (error) {
+    console.warn("Cashfree webhook signature could not be decoded:", error.message);
   }
 
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(env.CASHFREE_SECRET_KEY),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const sigBuffer = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(timestamp + rawBody));
-  const expectedStd = btoa(String.fromCharCode(...new Uint8Array(sigBuffer)));
-
-  if (signature !== expectedStd) {
+  if (!signatureValid) {
     return json({ error: "Invalid signature" }, 401, env);
   }
 
