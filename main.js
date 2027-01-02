@@ -220,29 +220,42 @@ document.addEventListener("DOMContentLoaded", () => {
     const orderId = params.get("order_id");
     if (!orderId) return;
 
-    try {
-      // The Worker re-checks the order status directly with
-      // Cashfree's server API (never trusting the URL/query params
-      // alone) before writing anything to Firestore.
-      const result = await callWorker("/verify-payment", { orderId });
-      const { status } = result;
+    let finalStatus = "PENDING";
+    let verificationError = null;
 
-      if (status === "SUCCESS") {
-        alert("🎉 Thank you for your contribution! Your contribution will reflect shortly.");
-      } else if (status === "PENDING") {
-        alert("Your payment is still processing. It will reflect shortly.");
-      } else {
-        alert("Payment failed or was cancelled. Please try again.");
+    // Cashfree can take a short time to finalise an attempt. Retry a few
+    // times before leaving the order ID in the URL for a later refresh.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const result = await callWorker("/verify-payment", { orderId });
+        finalStatus = result.status || "PENDING";
+        verificationError = null;
+        if (finalStatus !== "PENDING") break;
+      } catch (error) {
+        verificationError = error;
       }
-    } catch (error) {
-      console.error("Payment verification error:", error);
-      alert("We couldn't verify your payment. If money was deducted, contact us.");
-    } finally {
-      sessionStorage.removeItem(PENDING_KEY);
-      // Clean the order_id query param out of the URL.
-      window.history.replaceState({}, document.title, window.location.pathname);
-      updateProgress(); // Update progress bar after Cashfree return
+
+      if (attempt < 3) {
+        await new Promise((resolve) => setTimeout(resolve, [1500, 3000, 5000][attempt]));
+      }
     }
+
+    if (finalStatus === "SUCCESS") {
+      alert("🎉 Thank you for your contribution! Your contribution will reflect shortly.");
+      sessionStorage.removeItem(PENDING_KEY);
+      window.history.replaceState({}, document.title, window.location.pathname);
+    } else if (finalStatus === "FAILED") {
+      alert("Payment failed or was cancelled. If money was deducted, contact us before trying again.");
+      sessionStorage.removeItem(PENDING_KEY);
+      window.history.replaceState({}, document.title, window.location.pathname);
+    } else if (verificationError) {
+      console.error("Payment verification error:", verificationError);
+      alert("We couldn't verify your payment yet. Your order is saved. Refresh this page later to check again. If money was deducted, do not pay again.");
+    } else {
+      alert("Your payment is still processing. Your order is saved. Refresh this page later to check again. Please do not pay again while it is pending.");
+    }
+
+    updateProgress(); // Update progress bar after Cashfree return
   }
 
   // --- Footer (no colors) ---
