@@ -134,16 +134,22 @@ async function loadDonations() {
       : "—";
 
     const row = document.createElement("tr");
-    const mobile = data.phone ? `${data.countryCode || ""} ${data.phone}` : "—";
-    row.innerHTML = `
-      <td>${data.name || "-"}</td>
-      <td>${data.email || "-"}</td>
-      <td>${mobile}</td>
-      <td>₹${data.amount || 0}</td>
-      <td>${data.txnID || data.orderId || "—"}</td>
-      <td>${formattedDate}</td>
-      <td>${method}</td>
-      <td>${status}</td>`;
+    const mobile = data.phone ? (data.countryCode || "") + " " + data.phone : "—";
+    const cells = [
+      data.name || "-",
+      data.email || "-",
+      mobile,
+      "₹" + (data.amount || 0),
+      data.txnID || data.orderId || "—",
+      formattedDate,
+      method,
+      status,
+    ];
+    for (const value of cells) {
+      const cell = document.createElement("td");
+      cell.textContent = String(value);
+      row.appendChild(cell);
+    }
     donationsTable.appendChild(row);
 
     donationRows.push({
