@@ -200,6 +200,30 @@ async function firestoreCreate(env, collectionPath, docId, data) {
   return resp; // caller checks resp.ok / resp.status === 409
 }
 
+// Applies an update only if the donation has not changed since it was read.
+// This makes status transitions safe when webhook and return-page verification race.
+async function firestoreCompareAndSet(env, path, data, updateTime) {
+  if (!updateTime) throw new Error("Firestore document updateTime is missing.");
+  const token = await getAccessToken(env);
+  const query = new URLSearchParams();
+  for (const key of Object.keys(data)) query.append("updateMask.fieldPaths", key);
+  query.set("currentDocument.updateTime", updateTime);
+
+  const resp = await fetch(
+    firestoreBaseUrl(env) + "/" + path + "?" + query.toString(),
+    {
+      method: "PATCH",
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      body: JSON.stringify({ fields: toFirestoreFields(data) }),
+    }
+  );
+
+  if (resp.ok) return true;
+  const details = await resp.text();
+  if (resp.status === 409 || details.includes("FAILED_PRECONDITION")) return false;
+  throw new Error("Firestore conditional update failed: " + details);
+}
+
 // Deletes a webhook ledger entry when processing fails, allowing Cashfree
 // to retry the same event instead of treating a failed attempt as complete.
 async function firestoreDelete(env, path) {
@@ -247,12 +271,28 @@ async function firestoreSet(env, path, data) {
 // Queries documents in a collection
 async function firestoreQuery(env, collectionPath) {
   const token = await getAccessToken(env);
-  const resp = await fetch(`${firestoreBaseUrl(env)}/${collectionPath}`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!resp.ok) throw new Error(`Firestore QUERY ${collectionPath} failed: ${await resp.text()}`);
-  const data = await resp.json();
-  return (data.documents || []).map(doc => ({ id: doc.name.split('/').pop(), fields: fromFirestoreFields(doc.fields) }));
+  const documents = [];
+  let pageToken = null;
+
+  do {
+    const query = new URLSearchParams({ pageSize: "1000" });
+    if (pageToken) query.set("pageToken", pageToken);
+    const resp = await fetch(
+      firestoreBaseUrl(env) + "/" + collectionPath + "?" + query.toString(),
+      { headers: { Authorization: "Bearer " + token } }
+    );
+    if (!resp.ok) {
+      throw new Error("Firestore QUERY " + collectionPath + " failed: " + await resp.text());
+    }
+    const data = await resp.json();
+    documents.push(...(data.documents || []));
+    pageToken = data.nextPageToken || null;
+  } while (pageToken);
+
+  return documents.map((doc) => ({
+    id: doc.name.split("/").pop(),
+    fields: fromFirestoreFields(doc.fields),
+  }));
 }
 
 // ---------------------------------------------------------------
@@ -408,11 +448,10 @@ async function getCashfreePayments(env, orderId) {
 // ---------------------------------------------------------------
 async function fetchAndRecordOrderStatus(env, orderId) {
   const docPath = COLLECTION + "/" + orderId;
-  const before = await firestoreGet(env, docPath);
-  if (!before) throw new Error("Donation record not found for this order.");
+  let current = await firestoreGet(env, docPath);
+  if (!current) throw new Error("Donation record not found for this order.");
 
-  const beforeStatus = before.fields?.status || null;
-  const amount = Number(before.fields?.amount);
+  const amount = Number(current.fields?.amount);
   if (!Number.isFinite(amount) || amount <= 0) {
     throw new Error("Donation record has an invalid amount.");
   }
@@ -424,7 +463,6 @@ async function fetchAndRecordOrderStatus(env, orderId) {
   try {
     payments = await getCashfreePayments(env, orderId);
   } catch (error) {
-    // A temporary payments-endpoint failure must not block a verified PAID order.
     paymentLookupAvailable = false;
     console.warn("Cashfree payment-attempt lookup failed:", error.message);
   }
@@ -438,8 +476,8 @@ async function fetchAndRecordOrderStatus(env, orderId) {
     (order.order_currency || "INR") === "INR";
 
   const successfulPayment = payments.find((payment) => {
-    const paymentAmount = payment?.payment_amount ?? payment?.order_amount;
-    const paymentCurrency = payment?.payment_currency || payment?.order_currency;
+    const paymentAmount = payment?.order_amount;
+    const paymentCurrency = payment?.order_currency || payment?.payment_currency;
     return payment?.order_id === orderId &&
       payment?.payment_status === "SUCCESS" &&
       paymentAmount !== undefined &&
@@ -448,19 +486,7 @@ async function fetchAndRecordOrderStatus(env, orderId) {
       (paymentCurrency || "INR") === "INR";
   });
 
-  // Prefer the individual successful transaction. Keep PAID as a fallback
-  // for the short interval in which Cashfree's payment list may lag.
-  let status = "PENDING";
-  if (isCounted(beforeStatus)) {
-    status = beforeStatus;
-  } else if (successfulPayment || (raw === "PAID" && orderMatches)) {
-    status = "SUCCESS";
-  } else if (raw === "EXPIRED" || raw === "TERMINATED") {
-    status = "FAILED";
-  }
-
   const update = {
-    status,
     orderStatusRaw: raw,
     paymentStatuses: payments.map((payment) => payment.payment_status || "UNKNOWN"),
     paymentLookupAvailable,
@@ -475,18 +501,39 @@ async function fetchAndRecordOrderStatus(env, orderId) {
     update.paymentCompletionTime = successfulPayment.payment_completion_time || null;
   }
 
-  await firestoreSet(env, docPath, update);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const beforeStatus = current.fields?.status || null;
+    let status = "PENDING";
+    if (isCounted(beforeStatus)) {
+      status = beforeStatus;
+    } else if (successfulPayment || (raw === "PAID" && orderMatches)) {
+      status = "SUCCESS";
+    } else if (raw === "EXPIRED" || raw === "TERMINATED") {
+      status = "FAILED";
+    }
 
-  const wasCounted = isCounted(beforeStatus);
-  const isNowCounted = isCounted(status);
+    const applied = await firestoreCompareAndSet(
+      env, docPath, { ...update, status }, current.raw?.updateTime
+    );
+    if (applied) {
+      const wasCounted = isCounted(beforeStatus);
+      const isNowCounted = isCounted(status);
+      if (wasCounted !== isNowCounted) {
+        const amountDelta = isNowCounted ? amount : -amount;
+        const countDelta = isNowCounted ? 1 : -1;
+        await updatePublicStats(env, amountDelta, countDelta);
+      }
+      return status;
+    }
 
-  if (wasCounted !== isNowCounted) {
-    const amountDelta = isNowCounted ? amount : -amount;
-    const countDelta = isNowCounted ? 1 : -1;
-    await updatePublicStats(env, amountDelta, countDelta);
+    current = await firestoreGet(env, docPath);
+    if (!current) throw new Error("Donation record disappeared during verification.");
+    if (Number(current.fields?.amount) !== amount) {
+      throw new Error("Donation amount changed during payment verification.");
+    }
   }
 
-  return status;
+  throw new Error("Donation changed repeatedly during verification; retry the request.");
 }
 
 // ---------------------------------------------------------------
